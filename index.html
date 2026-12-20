@@ -846,6 +846,42 @@
   var adminUnlocked = false;
   var editingId = null;
 
+  // Controle de concorrência com o bot do Telegram (n8n), que também publica
+  // avisos direto no Worker. Antes de publicar, o painel busca o estado atual
+  // no Worker e mescla, para não apagar avisos que o bot publicou.
+  var baseUpdatedAt = null;
+  var touchedBannerIds = {};
+  var deletedBannerIds = {};
+
+  async function mergeRemoteBanners(){
+    if(!PUBLISH_ENDPOINT || !state) return;
+    var remote;
+    try{
+      var r = await fetch(PUBLISH_ENDPOINT + "/data.json", {cache:"no-store"});
+      if(!r.ok) return;
+      remote = await r.json();
+    }catch(e){ return; }
+    if(!remote || !Array.isArray(remote.banners)) return;
+    if((remote.updatedAt || null) === baseUpdatedAt) return;
+    var localById = {};
+    state.banners.forEach(function(b){ localById[b.id] = b; });
+    var merged = [];
+    var seen = {};
+    remote.banners.forEach(function(rb){
+      seen[rb.id] = true;
+      if(deletedBannerIds[rb.id]) return;
+      if(touchedBannerIds[rb.id] && localById[rb.id]) merged.push(localById[rb.id]);
+      else merged.push(rb);
+    });
+    state.banners.forEach(function(b){
+      if(!seen[b.id] && touchedBannerIds[b.id]) merged.push(b);
+    });
+    state.banners = merged;
+    baseUpdatedAt = remote.updatedAt || null;
+    if(adminUnlocked) renderAdminList();
+    renderBanners();
+  }
+
   function escapeHtml(s){
     return (s||"").replace(/[&<>"']/g, function(c){
       return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
@@ -1040,6 +1076,7 @@
       btn.addEventListener("click", function(){
         var id = btn.getAttribute("data-remove");
         state.banners = state.banners.filter(function(b){ return b.id !== id; });
+        deletedBannerIds[id] = true;
         if(editingId === id) cancelEdit();
         renderAdminList();
         renderBanners();
@@ -1305,6 +1342,7 @@
         return;
       }
       if(PUBLISH_ENDPOINT){
+        await mergeRemoteBanners();
         var resp = await fetch(PUBLISH_ENDPOINT + "/publish", {
           method: "POST",
           headers: { "Content-Type": "application/json", "Authorization": "Bearer " + ADMIN_KEY },
@@ -1314,6 +1352,9 @@
           var errBody = await resp.json().catch(function(){ return {}; });
           throw { code: errBody.error || ("http_" + resp.status) };
         }
+        baseUpdatedAt = state.updatedAt;
+        touchedBannerIds = {};
+        deletedBannerIds = {};
         showAdminMsg("Publicado! Pode levar até 1 minuto para todo mundo ver a mudança.", msgTarget);
         return;
       }
@@ -1453,6 +1494,7 @@
       document.getElementById("admin-dashboard-step").hidden = false;
       document.getElementById("admin-msg").hidden = true;
       renderAdminList();
+      mergeRemoteBanners();
       checkPublishAvailable();
       document.getElementById("input-show-instagram").checked = state.social.showInstagram !== false;
       document.getElementById("input-show-facebook").checked = state.social.showFacebook !== false;
@@ -1497,6 +1539,7 @@
       if(existing){
         if(file) existing.img = await resizeImageToDataUrl(file, 900, 0.78);
         Object.assign(existing, fields);
+        touchedBannerIds[existing.id] = true;
       }
       cancelEdit();
       renderAdminList();
@@ -1506,6 +1549,7 @@
       var dataUrl = await resizeImageToDataUrl(file, 900, 0.78);
       var banner = Object.assign({ id: "b-" + Date.now().toString(36), img: dataUrl }, fields);
       state.banners.push(banner);
+      touchedBannerIds[banner.id] = true;
       renderAdminList();
       renderBanners();
       e.target.reset();
@@ -1568,6 +1612,7 @@
 
   (async function init(){
     await loadState();
+    baseUpdatedAt = state.updatedAt || null;
     if(!state.gallery) state.gallery = [];
     state.gallery = migrateGalleryShape(state.gallery);
     if(!state.social) state.social = { showInstagram: true, showFacebook: true };
